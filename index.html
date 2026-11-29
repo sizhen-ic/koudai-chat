@@ -1161,7 +1161,9 @@ async function loadAll() {
     await saveSettings();
   }
 
-  S.convs = (await idbAll('convs')).filter((c) => c && c.messages && c.messages.length);
+  S.convs = (await idbAll('convs'))
+    .filter((c) => c && c.messages && c.messages.length)
+    .filter((c, i, arr) => arr.findIndex((x) => x.id === c.id) === i);   // 去掉重复项
   // 清掉以前留下的空对话（点了"新对话"但一句话没发的）
   const emptyOnes = (await idbAll('convs')).filter((c) => c && (!c.messages || !c.messages.length));
   for (const e of emptyOnes) { try { await idbDel('convs', e.id); } catch (err) { /* 忽略 */ } }
@@ -1788,8 +1790,7 @@ async function compact(conv, opts) {
   conv.archivedCount = older.length;
 
   await saveConv(conv);
-  await saveConv(copy);
-  S.convs.push(copy);
+  await saveConv(copy);   // saveConv 内部已把它加进 S.convs，这里不能再 push 一次
   return copy;
 }
 
@@ -2072,7 +2073,15 @@ async function runCompletion() {
     const secs = Math.max(1, Math.round(ms / 1000));
     const ttl = think.querySelector('.ttl');
     if (ttl) ttl.textContent = '已思考（用时 ' + secs + ' 秒）';
+    // 折叠会让上方高度突然减少，补偿一下滚动位置，否则画面会往上跳
+    const box = msgEl();
+    const beforeTop = box ? box.scrollTop : 0;
+    const beforeH = box ? box.scrollHeight : 0;
     think.open = false;
+    if (box) {
+      const delta = beforeH - box.scrollHeight;
+      if (delta > 0) box.scrollTop = Math.max(0, beforeTop - delta);
+    }
   };
 
   const ctrl = new AbortController();
@@ -2209,7 +2218,13 @@ async function runCompletion() {
       ts: nowTs(),
     });
     await saveConv(conv);
-    renderMessages(true);      // 重新渲染但不挪位置，避免生成完画面跳一下
+    // 重新渲染前记住滚动位置，渲染后原样放回去，避免画面跳动
+    const boxNow = msgEl();
+    const keepTop = boxNow ? boxNow.scrollTop : 0;
+    renderMessages(true);
+    if (boxNow) {
+      boxNow.scrollTop = Math.min(keepTop, Math.max(0, boxNow.scrollHeight - boxNow.clientHeight));
+    }
   } else if (!failed) {
     row.remove();
   }

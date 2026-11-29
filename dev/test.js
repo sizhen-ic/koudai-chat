@@ -163,6 +163,8 @@ setTimeout(async () => {
   ok('副本带记忆摘要', !!copy && /摘要内容/.test(copy.summary));
   ok('副本只保留近期消息', !!copy && copy.messages.length > 0 && copy.messages.length < 81, copy && ('len=' + copy.messages.length));
   ok('原对话记录了分叉去向', c2.forkedTo === (copy && copy.id));
+  ok('副本在会话列表里只出现一次', !!copy && K.S.convs.filter((x) => x.id === copy.id).length === 1,
+     'count=' + (copy ? K.S.convs.filter((x) => x.id === copy.id).length : -1));
   ok('切点落在 user', !copy || !copy.messages.length || copy.messages[0].role === 'user');
 
   /* 导出：App 内必须走原生保存（WebView 不处理 a.download） */
