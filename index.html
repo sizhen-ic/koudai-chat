@@ -191,6 +191,30 @@ details.think pre{white-space:pre-wrap;font:inherit;margin:6px 0 0;background:no
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
 .btn.danger{color:var(--danger)}
 .btn.ghost{background:transparent;color:var(--fg2)}
+
+/* 全屏等待遮罩（压缩记忆时用） */
+.busywrap{
+  position:fixed;inset:0;z-index:96;display:none;
+  align-items:center;justify-content:center;
+  background:rgba(4,8,16,.55);
+  backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);
+}
+.busywrap.show{display:flex}
+.busybox{
+  display:flex;flex-direction:column;align-items:center;gap:14px;
+  padding:26px 34px;border-radius:18px;
+  background:rgba(16,26,48,.88);
+  border:1px solid rgba(150,195,255,.22);
+  box-shadow:0 20px 50px rgba(0,0,0,.5);
+}
+.spinner{
+  width:34px;height:34px;border-radius:50%;
+  border:3px solid rgba(150,195,255,.22);
+  border-top-color:var(--accent);
+  animation:spin .8s linear infinite;
+}
+@keyframes spin{to{transform:rotate(360deg)}}
+.busytxt{font-size:13.5px;color:var(--fg2);max-width:220px;text-align:center;line-height:1.5}
 .section{margin:22px 0 10px;font-size:11.5px;color:var(--fg3);letter-spacing:.05em}
 #testout{font-size:12px;margin-top:9px;line-height:1.65;white-space:pre-wrap;word-break:break-word}
 input[type=range]{width:100%;accent-color:var(--accent)}
@@ -696,6 +720,12 @@ header{
   </div>
 </div>
 
+<div id="busywrap" class="busywrap" aria-hidden="true">
+  <div class="busybox">
+    <div class="spinner"></div>
+    <div class="busytxt" id="busyText">正在整理记忆…</div>
+  </div>
+</div>
 <div id="toast"></div>
 
 <div id="modalwrap">
@@ -1794,11 +1824,29 @@ async function compact(conv, opts) {
   return copy;
 }
 
+/* 压缩时的全屏等待遮罩，顺便挡住重复点击 */
+let compactBusy = false;
+
+function showBusy(text) {
+  const wrap = $('#busywrap');
+  if (!wrap) return;
+  const t = $('#busyText');
+  if (t && text) t.textContent = text;
+  wrap.classList.add('show');
+}
+
+function hideBusy() {
+  const wrap = $('#busywrap');
+  if (wrap) wrap.classList.remove('show');
+}
+
 async function maybeCompact(conv) {
   const u = usageOf(conv);
   if (u.used < u.budget) return;
+  if (compactBusy) return;              // 已经在压缩了，别并发再来一次
+  compactBusy = true;
+  showBusy('正在整理记忆，可能要几十秒…');
   try {
-    toast('对话够长了，正在整理记忆…', 2600);
     const copy = await compact(conv);
     if (copy) {
       S.current = copy;
@@ -1811,6 +1859,9 @@ async function maybeCompact(conv) {
   } catch (e) {
     console.warn('compact failed', e);
     toast('整理记忆失败：' + (e.message || e), 3200);
+  } finally {
+    compactBusy = false;
+    hideBusy();
   }
 }
 
@@ -2689,6 +2740,9 @@ $('#sheetCancel').addEventListener('click', closeSheet);
 
 $('#btnCompactNow').addEventListener('click', async () => {
   const out = $('#testout');
+  if (compactBusy) { out.textContent = '正在整理，请稍等…'; return; }
+  compactBusy = true;
+  showBusy('正在整理记忆…');
   out.textContent = '正在整理记忆…';
   try {
     const copy = await compact(S.current, { force: true });
@@ -2702,6 +2756,9 @@ $('#btnCompactNow').addEventListener('click', async () => {
     out.textContent = '已生成「' + copy.title + '」，原对话完整保留。';
   } catch (e) {
     out.innerHTML = '<span style="color:var(--danger)">整理失败：' + esc(e.message) + '</span>';
+  } finally {
+    compactBusy = false;
+    hideBusy();
   }
 });
 $('#btnExport').addEventListener('click', exportAll);
