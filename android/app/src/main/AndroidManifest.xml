@@ -17,6 +17,8 @@
 
     <!-- 主动消息通知（Android 13+ 需要用户授权） -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 定时任务在重启后仍然有效 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
         android:allowBackup="true"
@@ -42,6 +44,11 @@
         <receiver
             android:name=".PingReceiver"
             android:exported="false" />
+
+        <service
+            android:name=".ProactiveJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 
 </manifest>

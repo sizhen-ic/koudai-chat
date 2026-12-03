@@ -92,22 +92,26 @@ public class MainActivity extends Activity {
         web.loadUrl("https://" + DOMAIN + "/assets/index.html");
     }
 
-    /** 每小时唤醒一次，让 Proactive 自己判断要不要说话 */
+    /** 每小时唤醒一次，让 Proactive 自己判断要不要说话（用系统 JobScheduler，零依赖） */
     private void scheduleProactive() {
         try {
-            androidx.work.PeriodicWorkRequest req =
-                    new androidx.work.PeriodicWorkRequest.Builder(
-                            ProactiveWorker.class, 60, java.util.concurrent.TimeUnit.MINUTES)
-                            .setConstraints(new androidx.work.Constraints.Builder()
-                                    .setRequiredNetworkType(androidx.work.NetworkType.CONNECTED)
-                                    .build())
+            android.app.job.JobScheduler js =
+                    (android.app.job.JobScheduler) getSystemService(android.content.Context.JOB_SCHEDULER_SERVICE);
+            if (js == null) return;
+            for (android.app.job.JobInfo info : js.getAllPendingJobs()) {
+                if (info.getId() == 1001) return;   // 已经排过了
+            }
+            android.app.job.JobInfo job =
+                    new android.app.job.JobInfo.Builder(
+                            1001,
+                            new android.content.ComponentName(this, ProactiveJobService.class))
+                            .setPeriodic(60L * 60L * 1000L)
+                            .setRequiredNetworkType(android.app.job.JobInfo.NETWORK_TYPE_ANY)
+                            .setPersisted(true)
                             .build();
-            androidx.work.WorkManager.getInstance(this).enqueueUniquePeriodicWork(
-                    "koudai_proactive",
-                    androidx.work.ExistingPeriodicWorkPolicy.KEEP,
-                    req);
+            js.schedule(job);
         } catch (Throwable ignored) {
-            // WorkManager 不可用就算了，不影响正常聊天
+            // 系统不支持就算了，不影响正常聊天
         }
     }
 
