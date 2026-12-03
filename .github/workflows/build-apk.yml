@@ -97,7 +97,19 @@ jobs:
         run: |
           java -version
           gradle --version
-          gradle assembleDebug --no-daemon --stacktrace
+          set +e
+          gradle assembleDebug --no-daemon --stacktrace > /tmp/build.log 2>&1
+          code=$?
+          if [ $code -ne 0 ]; then
+            echo "===== 编译失败，错误摘要 ====="
+            grep -nE "error:|e: |What went wrong|FAILURE:|Caused by:" /tmp/build.log | head -40 || true
+            echo "===== 日志尾部 ====="
+            tail -40 /tmp/build.log
+            # 关键错误塞进注解，方便通过 API 读到
+            msg=$(grep -E "error:|e: |What went wrong" /tmp/build.log | head -12 | tr '\n' '|' | tr -d '%')
+            echo "::error title=gradle-error::${msg:0:1400}"
+          fi
+          exit $code
 
       - name: 上传 APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
