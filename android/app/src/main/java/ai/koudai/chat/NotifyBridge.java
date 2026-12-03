@@ -64,6 +64,19 @@ public class NotifyBridge {
         }
     }
 
+    /**
+     * 后台 worker 写下的待投递消息，取一次就清空（返回 JSON 字符串，没有则空串）
+     */
+    @JavascriptInterface
+    public String takePending() {
+        Context ctx = act.getApplicationContext();
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String p = sp.getString(Proactive.PENDING, "");
+        if (p == null) p = "";
+        if (p.length() > 0) sp.edit().putString(Proactive.PENDING, "").apply();
+        return p;
+    }
+
     @JavascriptInterface
     public void cancelPing() {
         Context ctx = act.getApplicationContext();

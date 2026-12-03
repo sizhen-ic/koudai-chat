@@ -87,8 +87,28 @@ public class MainActivity extends Activity {
         // 主动消息：定时 + 通知
         NotifyBridge.ensureChannel(this);
         web.addJavascriptInterface(new NotifyBridge(this), "KoudaiNotify");
+        scheduleProactive();
 
         web.loadUrl("https://" + DOMAIN + "/assets/index.html");
+    }
+
+    /** 每小时唤醒一次，让 Proactive 自己判断要不要说话 */
+    private void scheduleProactive() {
+        try {
+            androidx.work.PeriodicWorkRequest req =
+                    new androidx.work.PeriodicWorkRequest.Builder(
+                            ProactiveWorker.class, 60, java.util.concurrent.TimeUnit.MINUTES)
+                            .setConstraints(new androidx.work.Constraints.Builder()
+                                    .setRequiredNetworkType(androidx.work.NetworkType.CONNECTED)
+                                    .build())
+                            .build();
+            androidx.work.WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+                    "koudai_proactive",
+                    androidx.work.ExistingPeriodicWorkPolicy.KEEP,
+                    req);
+        } catch (Throwable ignored) {
+            // WorkManager 不可用就算了，不影响正常聊天
+        }
     }
 
     @Override
