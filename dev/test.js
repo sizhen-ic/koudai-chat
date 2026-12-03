@@ -10,7 +10,7 @@ const END = '/*__APP_JS_END__*/';
 const i1 = HTML.indexOf(START);
 const i2 = HTML.indexOf(END);
 let src = HTML.slice(i1 + START.length, i2);
-src = src.replace(/\}\)\(\);\s*$/, 'globalThis.__KD = { estTokens, md, usageOf, buildRequestMessages, compact, relGroup, downloadFile, saveConv, newConv, ttsClean, S, DEFAULTS };})();');
+src = src.replace(/\}\)\(\);\s*$/, 'globalThis.__KD = { estTokens, md, usageOf, buildRequestMessages, compact, relGroup, downloadFile, saveConv, newConv, ttsClean, normalizePing, fmtSpan, S, DEFAULTS };})();');
 
 /* ---------- 断言 ---------- */
 const results = [];
@@ -205,6 +205,20 @@ setTimeout(async () => {
   ok('朗读跳过代码块', spoken.includes('代码') && !spoken.includes('let a=1'));
   ok('朗读丢掉表格', !spoken.includes('| 1 | 2 |'));
   ok('朗读保留链接文字', spoken.includes('文档') && !spoken.includes('https://'));
+
+  /* 主动消息：时间窗清洗 */
+  K.S.settings.proactiveMin = 30;
+  K.S.settings.proactiveMax = 720;
+  const now0 = 1000000000000;
+  const p1 = K.normalizePing({ delayMinutes: 120, text: '在忙吗' }, now0);
+  ok('主动消息：正常计划', !!p1 && p1.at === now0 + 120 * 60000 && p1.text === '在忙吗');
+  const p2 = K.normalizePing({ delayMinutes: 5, text: '太近了' }, now0);
+  ok('主动消息：太近被抬到下限', !!p2 && p2.at === now0 + 30 * 60000, p2 && (p2.at - now0) / 60000 + ' 分钟');
+  const p3 = K.normalizePing({ delayMinutes: 99999, text: '太远了' }, now0);
+  ok('主动消息：太远被压到上限', !!p3 && p3.at === now0 + 720 * 60000, p3 && (p3.at - now0) / 60000 + ' 分钟');
+  ok('主动消息：空文本不排期', K.normalizePing({ delayMinutes: 60, text: '  ' }, now0) === null);
+  ok('主动消息：0 分钟表示不打扰', K.normalizePing({ delayMinutes: 0, text: '嗯' }, now0) === null);
+  ok('时长格式化', K.fmtSpan(30) === '30 分钟' && K.fmtSpan(120) === '2 小时', K.fmtSpan(30) + ' / ' + K.fmtSpan(120));
 
   console.log(results.join('\n'));
   const fails = results.filter((r) => r.startsWith('FAIL'));

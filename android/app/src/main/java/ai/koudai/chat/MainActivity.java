@@ -84,6 +84,10 @@ public class MainActivity extends Activity {
         tts.init(this);
         web.addJavascriptInterface(tts, "KoudaiTTS");
 
+        // 主动消息：定时 + 通知
+        NotifyBridge.ensureChannel(this);
+        web.addJavascriptInterface(new NotifyBridge(this), "KoudaiNotify");
+
         web.loadUrl("https://" + DOMAIN + "/assets/index.html");
     }
 

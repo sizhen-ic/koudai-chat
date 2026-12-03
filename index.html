@@ -686,6 +686,23 @@ header{
       <div class="hint" id="ttsHint">点消息下方的喇叭图标即可朗读。</div>
     </div>
 
+    <div class="section">主动消息</div>
+    <div class="field">
+      <label style="display:flex;align-items:center;gap:10px;color:var(--fg);font-size:14px">
+        <input type="checkbox" id="fProactive" style="width:18px;height:18px;flex:0 0 auto">
+        <span>让它主动找我说话</span>
+      </label>
+      <div class="hint">开启后，每次回答完会让它自己决定「过多久、说什么」，到点用系统通知提醒；点通知直接进对话。App 完全关闭时只会有预先生成的那一条。</div>
+    </div>
+    <div class="field">
+      <label>最短间隔 <span id="pingMinVal" style="color:var(--fg3)"></span></label>
+      <input type="range" id="fPingMin" min="15" max="240" step="15">
+    </div>
+    <div class="field">
+      <label>最长间隔 <span id="pingMaxVal" style="color:var(--fg3)"></span></label>
+      <input type="range" id="fPingMax" min="60" max="1440" step="30">
+    </div>
+
     <div class="section">数据</div>
     <div class="field">
       <label>存储位置</label>
@@ -1150,6 +1167,9 @@ const DEFAULTS = {
   bgBright: 0.84,
   bgDim: 0.10,
   ttsRate: 1,
+  proactive: false,
+  proactiveMin: 30,
+  proactiveMax: 720,
   v: 4,
   system: '',
 };
@@ -1204,6 +1224,7 @@ async function loadAll() {
   S.current = S.convs.find((c) => c.id === curId) || S.convs[0] || null;
   // 没有会话时只建一个"草稿"，发出第一条消息才会真正入库
   if (!S.current) S.current = newConv();
+  S.ping = (await idbGet('meta', 'ping')) || null;
 }
 
 async function saveConv(c) {
@@ -1866,6 +1887,87 @@ async function maybeCompact(conv) {
 }
 
 /* =========================================================
+   主动消息：模型决定何时开口，系统闹钟负责到点提醒
+   ========================================================= */
+const PING_PROMPT =
+  '你正在扮演一个会主动找用户说话的聊天对象。\n' +
+  '根据下面的对话，判断你过多久会主动再说一句，以及说什么。\n' +
+  '只输出 JSON，不要任何解释，格式：{"delayMinutes": 数字, "text": "一句话"}\n' +
+  '规则：\n' +
+  '1. delayMinutes 是分钟数，取值 30 到 720 之间。\n' +
+  '2. text 像微信里随口想到对方那样，一两句中文，口语，不客套，不复述对话，不要每次都用提问收尾。\n' +
+  '3. 如果这段对话已经自然结束、再说什么都尴尬，输出 {"delayMinutes":0,"text":""}。';
+
+/** 把分钟数说成人话 */
+function fmtSpan(min) {
+  const m = Number(min) || 0;
+  if (m < 60) return m + ' 分钟';
+  const h = m / 60;
+  return (Number.isInteger(h) ? h : h.toFixed(1)) + ' 小时';
+}
+
+/** 清洗模型给的计划：夹在设置的时间窗里，文本为空就放弃 */
+function normalizePing(obj, now) {
+  const lo = Math.max(5, Number(S.settings.proactiveMin) || 30);
+  const hi = Math.max(lo, Number(S.settings.proactiveMax) || 720);
+  const d = Number(obj && obj.delayMinutes);
+  const text = String((obj && obj.text) || '').trim().slice(0, 200);
+  if (!text || !isFinite(d) || d <= 0) return null;
+  const minutes = Math.min(hi, Math.max(lo, d));
+  return { at: now + Math.round(minutes) * 60000, text };
+}
+
+async function planPing(conv) {
+  if (!S.settings.proactive) return;
+  const recent = conv.messages.filter((m) => !m.archived).slice(-8);
+  if (recent.length < 2) return;
+  const transcript = recent
+    .map((m) => (m.role === 'user' ? '用户：' : '你：') + String(m.content || '').slice(0, 300))
+    .join('\n');
+  try {
+    const out = await chatOnce([
+      { role: 'system', content: PING_PROMPT },
+      { role: 'user', content: '【对话】\n' + transcript + '\n\n【现在时间】' + timeLine() },
+    ]);
+    const m = String(out || '').match(/\{[\s\S]*\}/);
+    if (!m) return;
+    const plan = normalizePing(JSON.parse(m[0]), nowTs());
+    if (!plan) return;
+    S.ping = { convId: conv.id, at: plan.at, text: plan.text };
+    await idbPut('meta', S.ping, 'ping');
+    try {
+      if (window.KoudaiNotify && window.KoudaiNotify.schedule) {
+        window.KoudaiNotify.schedule(plan.at, plan.text);
+      }
+    } catch (e) { /* 没有原生桥就只靠 App 内的定时器 */ }
+  } catch (e) {
+    console.warn('planPing failed', e);
+  }
+}
+
+async function deliverPing() {
+  const p = S.ping;
+  if (!p || !p.at || nowTs() < p.at) return;
+  const target = S.convs.find((c) => c.id === p.convId) || S.current;
+  if (target && p.text) {
+    target.messages.push({ role: 'assistant', content: p.text, ts: nowTs(), proactive: true });
+    await saveConv(target);
+  }
+  S.ping = null;
+  await idbPut('meta', '', 'ping');
+  try {
+    if (window.KoudaiNotify && window.KoudaiNotify.cancelPing) window.KoudaiNotify.cancelPing();
+  } catch (e) { /* 忽略 */ }
+  if (target && S.current && target.id === S.current.id) renderMessages();
+  renderConvList();
+  toast('大肥鱼发来一条消息', 2600);
+}
+
+if (typeof setInterval === 'function') {
+  setInterval(() => { deliverPing().catch(() => {}); }, 30000);
+}
+
+/* =========================================================
    附件：上传到 Files API，对话里用 file_id 引用
    ========================================================= */
 const IMAGE_EXT = /\.(jpe?g|png|gif|webp)$/i;
@@ -2285,6 +2387,7 @@ async function runCompletion() {
   await maybeCompact(conv);
   updateChrome();
   if (full && wasShort) scrollBottom(true);   // 只有短回答才贴底
+  if (full && !failed) planPing(conv).catch(() => {});   // 让它自己决定下次什么时候开口
   refreshBalance(false);
 }
 
@@ -2525,6 +2628,15 @@ function openSettings() {
     $('#fTtsRate').value = S.settings.ttsRate;
     $('#ttsRateVal').textContent = Number(S.settings.ttsRate).toFixed(1) + '×';
   }
+  if ($('#fProactive')) $('#fProactive').checked = !!S.settings.proactive;
+  if ($('#fPingMin')) {
+    $('#fPingMin').value = S.settings.proactiveMin;
+    $('#pingMinVal').textContent = fmtSpan(S.settings.proactiveMin);
+  }
+  if ($('#fPingMax')) {
+    $('#fPingMax').value = S.settings.proactiveMax;
+    $('#pingMaxVal').textContent = fmtSpan(S.settings.proactiveMax);
+  }
   const ttsHint = $('#ttsHint');
   if (ttsHint) {
     let native = false;
@@ -2552,6 +2664,9 @@ function saveSettingsFromForm() {
   if ($('#fBgBright')) S.settings.bgBright = Math.max(0.2, Math.min(1.2, Number($('#fBgBright').value) || DEFAULTS.bgBright));
   if ($('#fBgDim')) S.settings.bgDim = Math.max(0, Math.min(0.75, Number($('#fBgDim').value) || 0));
   if ($('#fTtsRate')) S.settings.ttsRate = Math.max(0.6, Math.min(1.8, Number($('#fTtsRate').value) || 1));
+  if ($('#fProactive')) S.settings.proactive = !!$('#fProactive').checked;
+  if ($('#fPingMin')) S.settings.proactiveMin = Math.max(15, Number($('#fPingMin').value) || 30);
+  if ($('#fPingMax')) S.settings.proactiveMax = Math.max(S.settings.proactiveMin, Number($('#fPingMax').value) || 720);
   applyBgLook();
   if ($('#fRichLayout')) S.settings.richLayout = !!$('#fRichLayout').checked;
   if ($('#fReminder')) S.settings.reminder = !!$('#fReminder').checked;
@@ -3153,6 +3268,24 @@ function resetBackground() {
       if (lbl) lbl.textContent = Number(ttsRate.value).toFixed(1) + '×';
     });
   }
+
+  const pMin = $('#fPingMin');
+  if (pMin) pMin.addEventListener('input', () => {
+    const lbl = $('#pingMinVal');
+    if (lbl) lbl.textContent = fmtSpan(pMin.value);
+  });
+  const pMax = $('#fPingMax');
+  if (pMax) pMax.addEventListener('input', () => {
+    const lbl = $('#pingMaxVal');
+    if (lbl) lbl.textContent = fmtSpan(pMax.value);
+  });
+  const pro = $('#fProactive');
+  if (pro) pro.addEventListener('change', () => {
+    if (!pro.checked) return;
+    try {
+      if (window.KoudaiNotify && !window.KoudaiNotify.canNotify()) window.KoudaiNotify.requestPermission();
+    } catch (e) { /* 忽略 */ }
+  });
 })();
 
 /* =========================================================
@@ -3200,6 +3333,7 @@ if (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches
   applyCustomBg(readStoredBg());
   renderConvList();
   renderPending();
+  deliverPing().catch(() => {});
   refreshBalance(true);  if (!S.settings.apiKey) setTimeout(() => toast('先点右上角 ⚙ 填 API Key'), 800);
   if (STORE_MODE === 'ls') setTimeout(() => toast('本地文件模式容量有限，建议用网址打开', 3200), 2200);
 })();
