@@ -684,8 +684,19 @@ header{
       <label>朗读引擎</label>
       <select id="fTtsEngine">
         <option value="system">系统语音（离线、免费、机械）</option>
-        <option value="cloud">云端神经语音（有人味、按字数计费）</option>
+        <option value="deepseek">DeepSeek 官方语音（用现在的 Key）</option>
+        <option value="openai">其他 OpenAI 兼容接口</option>
       </select>
+    </div>
+    <div id="ttsDsBox" style="display:none">
+      <div class="field">
+        <label>音色</label>
+        <select id="fTtsDsVoice">
+          <option value="stella">stella · 海星（女声，默认）</option>
+          <option value="tide">tide · 暗潮（男声）</option>
+        </select>
+        <div class="hint">直接用你上面填的 DeepSeek Key，不用另外注册、不用另外充值，按字符计费。</div>
+      </div>
     </div>
     <div id="ttsCloudBox" style="display:none">
       <div class="field">
@@ -695,7 +706,7 @@ header{
       <div class="field">
         <label>API Key</label>
         <input type="password" id="fTtsKey" placeholder="sk-...">
-        <div class="hint">任何 OpenAI 兼容的 <code>/audio/speech</code> 接口都能用：硅基流动、OpenAI、其他中转都行。只存在本机。</div>
+        <div class="hint">任何 OpenAI 兼容的 <code>/audio/speech</code> 接口都能用。只存在本机。</div>
       </div>
       <div class="field">
         <label>模型</label>
@@ -704,7 +715,7 @@ header{
       <div class="field">
         <label>音色</label>
         <input type="text" id="fTtsVoice" placeholder="FunAudioLLM/CosyVoice2-0.5B:claire">
-        <div class="hint">硅基流动：claire 温柔、anna 沉稳、bella 激情、diana 欢快（女声）；alex 沉稳、benjamin 低沉、charles 磁性、david 欢快（男声）。要带模型前缀。</div>
+        <div class="hint">要带模型前缀。硅基流动举例：claire 温柔、anna 沉稳、diana 欢快（女声）；alex、benjamin（男声）。</div>
       </div>
     </div>
     <div class="field">
@@ -1192,6 +1203,7 @@ const DEFAULTS = {
   bgDim: 0.10,
   ttsRate: 1,
   ttsEngine: 'system',
+  ttsDsVoice: 'stella',
   ttsBase: 'https://api.siliconflow.cn/v1',
   ttsKey: '',
   ttsModel: 'FunAudioLLM/CosyVoice2-0.5B',
@@ -1270,11 +1282,14 @@ async function saveConv(c) {
     try { await idbPut('meta', c.id, 'currentId'); } catch (e) { /* 忽略 */ }
   }
 }
-/** 云端语音的输入框只在选了"云端"时显示 */
+/** 云端语音的输入框只在选了对应引擎时显示 */
 function syncTtsBox() {
-  const box = $('#ttsCloudBox');
   const sel = $('#fTtsEngine');
-  if (box && sel) box.style.display = sel.value === 'cloud' ? '' : 'none';
+  const v = sel ? sel.value : 'system';
+  const ds = $('#ttsDsBox');
+  const cloud = $('#ttsCloudBox');
+  if (ds) ds.style.display = v === 'deepseek' ? '' : 'none';
+  if (cloud) cloud.style.display = v === 'openai' ? '' : 'none';
 }
 
 const saveSettings = () => idbPut('meta', S.settings, 'settings');
@@ -2501,8 +2516,21 @@ async function readAloud(index) {
   const rate = Number(S.settings.ttsRate) || 1;
   let started = false;
 
-  // 1. 云端神经 TTS（Java 侧发请求，绕开跨域）
-  if (S.settings.ttsEngine === 'cloud' && S.settings.ttsKey) {
+  // 1. 云端语音（Java 侧发请求，绕开跨域）
+  const engine = S.settings.ttsEngine || 'system';
+  if (engine === 'deepseek' && S.settings.apiKey) {
+    try {
+      if (window.KoudaiCloudTTS && typeof window.KoudaiCloudTTS.speakDeepSeek === 'function') {
+        started = !!window.KoudaiCloudTTS.speakDeepSeek(
+          S.settings.baseUrl, S.settings.apiKey, S.settings.ttsDsVoice, text);
+        if (!started) toast('语音合成没启动，检查 API Key', 3000);
+      } else {
+        toast('当前环境不支持云端语音，请用 APK', 3000);
+      }
+    } catch (e) {
+      started = false;
+    }
+  } else if (engine === 'openai' && S.settings.ttsKey) {
     try {
       if (window.KoudaiCloudTTS && typeof window.KoudaiCloudTTS.speak === 'function') {
         started = !!window.KoudaiCloudTTS.speak(
@@ -2649,11 +2677,12 @@ function openSettings() {
     $('#ttsRateVal').textContent = Number(S.settings.ttsRate).toFixed(1) + '×';
   }
   if ($('#fTtsEngine')) {
-    $('#fTtsEngine').value = S.settings.ttsEngine === 'cloud' ? 'cloud' : 'system';
+    $('#fTtsEngine').value = S.settings.ttsEngine || 'system';
     $('#fTtsBase').value = S.settings.ttsBase || '';
     $('#fTtsKey').value = S.settings.ttsKey || '';
     $('#fTtsModel').value = S.settings.ttsModel || '';
     $('#fTtsVoice').value = S.settings.ttsVoice || '';
+    if ($('#fTtsDsVoice')) $('#fTtsDsVoice').value = S.settings.ttsDsVoice === 'tide' ? 'tide' : 'stella';
     syncTtsBox();
   }
   if ($('#fProactive')) $('#fProactive').checked = !!S.settings.proactive;
@@ -2689,11 +2718,12 @@ function saveSettingsFromForm() {
   if ($('#fBgDim')) S.settings.bgDim = Math.max(0, Math.min(0.75, Number($('#fBgDim').value) || 0));
   if ($('#fTtsRate')) S.settings.ttsRate = Math.max(0.6, Math.min(1.8, Number($('#fTtsRate').value) || 1));
   if ($('#fTtsEngine')) {
-    S.settings.ttsEngine = $('#fTtsEngine').value === 'cloud' ? 'cloud' : 'system';
+    S.settings.ttsEngine = $('#fTtsEngine').value || 'system';
     S.settings.ttsBase = $('#fTtsBase').value.trim();
     S.settings.ttsKey = $('#fTtsKey').value.trim();
     S.settings.ttsModel = $('#fTtsModel').value.trim();
     S.settings.ttsVoice = $('#fTtsVoice').value.trim();
+    if ($('#fTtsDsVoice')) S.settings.ttsDsVoice = $('#fTtsDsVoice').value === 'tide' ? 'tide' : 'stella';
   }
   if ($('#fProactive')) S.settings.proactive = !!$('#fProactive').checked;
   if ($('#fPingMin')) S.settings.proactiveMin = Math.max(15, Number($('#fPingMin').value) || 30);

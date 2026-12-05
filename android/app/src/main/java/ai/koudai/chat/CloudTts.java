@@ -31,6 +31,58 @@ public class CloudTts {
         this.web = web;
     }
 
+    /**
+     * DeepSeek 官方语音：POST {base}/v1/tools/tts，返回 24kHz WAV。
+     * 用用户已经在用的那个 Key，不需要额外服务。
+     */
+    @JavascriptInterface
+    public boolean speakDeepSeek(String baseUrl, String apiKey, String voice, String text) {
+        stop();
+        if (text == null || text.trim().isEmpty()) return false;
+        if (apiKey == null || apiKey.trim().isEmpty()) return false;
+        if (baseUrl == null || baseUrl.trim().isEmpty()) return false;
+
+        String base = baseUrl.trim();
+        while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+        if (base.endsWith("/v1")) base = base.substring(0, base.length() - 3);
+        final String url = base + "/v1/tools/tts";
+        final String key = apiKey.trim();
+        final String vc = (voice == null || voice.trim().isEmpty()) ? "stella" : voice.trim();
+
+        final List<String> chunks = split(text, 900);
+        if (chunks.isEmpty()) return false;
+
+        final File dir = new File(web.getContext().getCacheDir(), "tts");
+        if (!dir.exists()) dir.mkdirs();
+
+        cancelled = false;
+        worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                List<File> files = new ArrayList<>();
+                try {
+                    for (int i = 0; i < chunks.size(); i++) {
+                        if (cancelled) return;
+                        JSONObject body = new JSONObject();
+                        body.put("text", chunks.get(i));
+                        body.put("voice_id", vc);
+                        body.put("format", "wav");
+                        File out = new File(dir, "ds_" + i + ".wav");
+                        if (!post(url, key, body, out)) { playError(); return; }
+                        files.add(out);
+                    }
+                } catch (Exception e) {
+                    playError();
+                    return;
+                }
+                if (cancelled) return;
+                playList(files, 0);
+            }
+        });
+        worker.start();
+        return true;
+    }
+
     @JavascriptInterface
     public boolean speak(String baseUrl, String apiKey, String model, String voice, String text, float rate) {
         stop();
@@ -95,7 +147,6 @@ public class CloudTts {
 
     private boolean fetch(String base, String key, String model, String voice,
                           String text, float rate, File out) {
-        HttpURLConnection conn = null;
         try {
             String b = base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
             String url = b.endsWith("/audio/speech") ? b : b + "/audio/speech";
@@ -107,9 +158,19 @@ public class CloudTts {
             body.put("response_format", "mp3");
             if (rate > 0) body.put("speed", Math.min(2.0, Math.max(0.5, rate)));
 
+            return post(url, key, body, out);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 发一个 JSON 请求，把返回的音频写进 out */
+    private boolean post(String url, String key, JSONObject body, File out) {
+        HttpURLConnection conn = null;
+        try {
             conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setConnectTimeout(15000);
-            conn.setReadTimeout(60000);
+            conn.setReadTimeout(90000);
             conn.setRequestMethod("POST");
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("Authorization", "Bearer " + key);
