@@ -12,6 +12,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -74,6 +75,9 @@ public class CloudTts {
                         }
                         if (gen != generation) return;
                         if (err != null) { fail(gen, err); return; }
+                        String prep = prepareWav(out);
+                        if (gen != generation) return;
+                        if (prep != null) { fail(gen, prep); return; }
                         files.add(out);
                     } catch (Exception e) {
                         if (gen != generation) return;
@@ -198,10 +202,59 @@ public class CloudTts {
                     mp.prepare();
                     mp.start();
                 } catch (Exception e) {
-                    fail(gen, "音频播放失败");
+                    fail(gen, "音频播放失败（" + e.getClass().getSimpleName() + "）");
                 }
             }
         });
+    }
+
+    /**
+     * 流式返回的 WAV 头部长度字段常是占位符（0xFFFFFFFF），播放器会拒绝解码。
+     * 这里按真实文件大小把 RIFF 和 data 两处的长度改回去；顺便确认它确实是 WAV。
+     */
+    private static String prepareWav(File f) {
+        RandomAccessFile raf = null;
+        try {
+            long len = f.length();
+            if (len < 44) return "音频太短（" + len + " 字节）";
+            raf = new RandomAccessFile(f, "rw");
+            byte[] head = new byte[(int) Math.min(len, 4096)];
+            raf.readFully(head);
+            if (!(head[0] == 'R' && head[1] == 'I' && head[2] == 'F' && head[3] == 'F')) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < 6; i++) {
+                    int c = head[i] & 0xff;
+                    sb.append(c >= 32 && c < 127 ? (char) c : '.');
+                }
+                return "返回的不是 WAV（开头：" + sb + "）";
+            }
+            // RIFF size = 文件长度 - 8
+            writeLe32(raf, 4, (int) (len - 8));
+            // 找到 data 块，把它的长度改成剩余字节数
+            int idx = -1;
+            for (int i = 12; i + 8 <= head.length; i++) {
+                if (head[i] == 'd' && head[i + 1] == 'a' && head[i + 2] == 't' && head[i + 3] == 'a') {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx >= 0) writeLe32(raf, idx + 4, (int) (len - (idx + 8)));
+            return null;
+        } catch (Exception e) {
+            return "音频写入失败";
+        } finally {
+            if (raf != null) {
+                try { raf.close(); } catch (Exception ignored) { }
+            }
+        }
+    }
+
+    private static void writeLe32(RandomAccessFile raf, long offset, int value) throws Exception {
+        raf.seek(offset);
+        raf.write(value & 0xff);
+        raf.write((value >> 8) & 0xff);
+        raf.write((value >> 16) & 0xff);
+        raf.write((value >> 24) & 0xff);
     }
 
     /** 发一个 JSON 请求，把音频写进 out；成功返回 null，失败返回原因 */
