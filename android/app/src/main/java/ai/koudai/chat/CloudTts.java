@@ -6,9 +6,11 @@ import android.webkit.WebView;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -17,32 +19,32 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 云端神经 TTS：把文字发给 OpenAI 兼容的 /audio/speech 接口，拿回音频再播放。
- * 放在 Java 里做，一是绕开 WebView 的跨域限制，二是能边下边播。
+ * 云端语音：把文字发给 TTS 接口，拿回音频再播放。
+ * 放在 Java 里做，一是绕开 WebView 的跨域限制，二是能把长文本切段连播。
+ *
+ * 并发用一个「代次」号控制：每次开始朗读、每次停止都让代次 +1，
+ * 旧线程发现自己过期就安静退出——既不打断它（打断会产生 InterruptedIOException 噪音），
+ * 也不会让被取代的任务弹出错误提示。
  */
 public class CloudTts {
 
     private final WebView web;
     private MediaPlayer mp;
-    private Thread worker;
-    private volatile boolean cancelled = false;
+    private volatile int generation = 0;
     private volatile String lastError = "";
 
     public CloudTts(WebView web) {
         this.web = web;
     }
 
-    /**
-     * DeepSeek 官方语音：POST {base}/v1/tools/tts，返回 24kHz WAV。
-     * 用用户已经在用的那个 Key，不需要额外服务。
-     */
+    /** DeepSeek 官方语音：POST {base}/v1/tools/tts，返回 WAV，用同一个 Key */
     @JavascriptInterface
     public boolean speakDeepSeek(String baseUrl, String apiKey, String voice, String text) {
-        stop();
         if (text == null || text.trim().isEmpty()) return false;
         if (apiKey == null || apiKey.trim().isEmpty()) return false;
         if (baseUrl == null || baseUrl.trim().isEmpty()) return false;
 
+        final int gen = startRun();
         String base = baseUrl.trim();
         while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
         if (base.endsWith("/v1")) base = base.substring(0, base.length() - 3);
@@ -50,101 +52,111 @@ public class CloudTts {
         final String url2 = base + "/tools/tts";
         final String key = apiKey.trim();
         final String vc = (voice == null || voice.trim().isEmpty()) ? "stella" : voice.trim();
-
         final List<String> chunks = split(text, 900);
         if (chunks.isEmpty()) return false;
+        final File dir = cacheDir();
 
-        final File dir = new File(web.getContext().getCacheDir(), "tts");
-        if (!dir.exists()) dir.mkdirs();
-
-        cancelled = false;
-        lastError = "";
-        worker = new Thread(new Runnable() {
+        new Thread(new Runnable() {
             @Override
             public void run() {
                 List<File> files = new ArrayList<>();
-                try {
-                    for (int i = 0; i < chunks.size(); i++) {
-                        if (cancelled) return;
+                for (int i = 0; i < chunks.size(); i++) {
+                    if (gen != generation) return;
+                    try {
                         JSONObject body = new JSONObject();
                         body.put("text", chunks.get(i));
                         body.put("voice_id", vc);
                         body.put("format", "wav");
-                        File out = new File(dir, "ds_" + i + ".wav");
+                        File out = new File(dir, "ds_" + gen + "_" + i + ".wav");
                         String err = post(url1, key, body, out);
                         if (err != null && err.startsWith("HTTP 404")) {
-                            err = post(url2, key, body, out);   // 有些部署不带 /v1
+                            err = post(url2, key, body, out);
                         }
-                        if (err != null) {
-                            lastError = err;
-                            playError();
-                            return;
-                        }
+                        if (gen != generation) return;
+                        if (err != null) { fail(gen, err); return; }
                         files.add(out);
+                    } catch (Exception e) {
+                        if (gen != generation) return;
+                        fail(gen, "构造请求失败");
+                        return;
                     }
-                } catch (Exception e) {
-                    lastError = "解析失败：" + e.getClass().getSimpleName();
-                    playError();
-                    return;
                 }
-                if (cancelled) return;
-                playList(files, 0);
+                if (gen != generation) return;
+                playList(gen, files, 0);
             }
-        });
-        worker.start();
+        }).start();
         return true;
     }
 
+    /** 通用 OpenAI 兼容接口：POST {base}/audio/speech，返回 MP3 */
     @JavascriptInterface
     public boolean speak(String baseUrl, String apiKey, String model, String voice, String text, float rate) {
-        stop();
         if (text == null || text.trim().isEmpty()) return false;
         if (apiKey == null || apiKey.trim().isEmpty()) return false;
         if (baseUrl == null || baseUrl.trim().isEmpty()) return false;
 
-        final String base = baseUrl.trim();
+        final int gen = startRun();
+        String b = baseUrl.trim();
+        while (b.endsWith("/")) b = b.substring(0, b.length() - 1);
+        final String url = b.endsWith("/audio/speech") ? b : b + "/audio/speech";
         final String key = apiKey.trim();
-        final String mdl = model == null || model.trim().isEmpty() ? "FunAudioLLM/CosyVoice2-0.5B" : model.trim();
-        final String vc = voice == null || voice.trim().isEmpty() ? "FunAudioLLM/CosyVoice2-0.5B:claire" : voice.trim();
-        final List<String> chunks = split(text, 260);
+        final String mdl = (model == null || model.trim().isEmpty()) ? "FunAudioLLM/CosyVoice2-0.5B" : model.trim();
+        final String vc = (voice == null || voice.trim().isEmpty()) ? "FunAudioLLM/CosyVoice2-0.5B:claire" : voice.trim();
+        final float rt = rate;
+        final List<String> chunks = split(text, 400);
         if (chunks.isEmpty()) return false;
+        final File dir = cacheDir();
 
-        final File dir = new File(web.getContext().getCacheDir(), "tts");
-        if (!dir.exists()) dir.mkdirs();
-
-        worker = new Thread(new Runnable() {
+        new Thread(new Runnable() {
             @Override
             public void run() {
                 List<File> files = new ArrayList<>();
-                try {
-                    for (int i = 0; i < chunks.size(); i++) {
-                        if (cancelled) return;
-                        File out = new File(dir, "part_" + i + ".mp3");
-                        if (!fetch(base, key, mdl, vc, chunks.get(i), rate, out)) {
-                            playError();
-                            return;
-                        }
+                for (int i = 0; i < chunks.size(); i++) {
+                    if (gen != generation) return;
+                    try {
+                        JSONObject body = new JSONObject();
+                        body.put("model", mdl);
+                        body.put("input", chunks.get(i));
+                        body.put("voice", vc);
+                        body.put("response_format", "mp3");
+                        if (rt > 0) body.put("speed", Math.min(2.0, Math.max(0.5, rt)));
+                        File out = new File(dir, "oa_" + gen + "_" + i + ".mp3");
+                        String err = post(url, key, body, out);
+                        if (gen != generation) return;
+                        if (err != null) { fail(gen, err); return; }
                         files.add(out);
+                    } catch (Exception e) {
+                        if (gen != generation) return;
+                        fail(gen, "构造请求失败");
+                        return;
                     }
-                } catch (Exception e) {
-                    playError();
-                    return;
                 }
-                if (cancelled) return;
-                playList(files, 0);
+                if (gen != generation) return;
+                playList(gen, files, 0);
             }
-        });
-        worker.start();
+        }).start();
         return true;
     }
 
     @JavascriptInterface
     public void stop() {
-        cancelled = true;
-        if (worker != null) {
-            worker.interrupt();
-            worker = null;
-        }
+        generation++;          // 让在跑的任务作废，它自己会退出
+        releasePlayer();
+    }
+
+    private int startRun() {
+        stop();
+        lastError = "";
+        return ++generation;
+    }
+
+    private File cacheDir() {
+        File dir = new File(web.getContext().getCacheDir(), "tts");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    private void releasePlayer() {
         web.post(new Runnable() {
             @Override
             public void run() {
@@ -157,38 +169,48 @@ public class CloudTts {
         });
     }
 
-    private boolean fetch(String base, String key, String model, String voice,
-                          String text, float rate, File out) {
-        try {
-            String b = base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
-            String url = b.endsWith("/audio/speech") ? b : b + "/audio/speech";
-
-            JSONObject body = new JSONObject();
-            body.put("model", model);
-            body.put("input", text);
-            body.put("voice", voice);
-            body.put("response_format", "mp3");
-            if (rate > 0) body.put("speed", Math.min(2.0, Math.max(0.5, rate)));
-
-            String err = post(url, key, body, out);
-            if (err != null) {
-                lastError = err;
-                return false;
+    private void playList(final int gen, final List<File> files, final int index) {
+        web.post(new Runnable() {
+            @Override
+            public void run() {
+                if (gen != generation) return;
+                if (index >= files.size()) { done(gen); return; }
+                try {
+                    if (mp != null) {
+                        try { mp.release(); } catch (Exception ignored) { }
+                        mp = null;
+                    }
+                    mp = new MediaPlayer();
+                    mp.setDataSource(files.get(index).getAbsolutePath());
+                    mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                        @Override
+                        public void onCompletion(MediaPlayer m) {
+                            playList(gen, files, index + 1);
+                        }
+                    });
+                    mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                        @Override
+                        public boolean onError(MediaPlayer m, int what, int extra) {
+                            fail(gen, "音频播放失败");
+                            return true;
+                        }
+                    });
+                    mp.prepare();
+                    mp.start();
+                } catch (Exception e) {
+                    fail(gen, "音频播放失败");
+                }
             }
-            return true;
-        } catch (Exception e) {
-            lastError = "构造请求失败";
-            return false;
-        }
+        });
     }
 
-    /** 发一个 JSON 请求，把返回的音频写进 out；成功返回 null，失败返回原因 */
+    /** 发一个 JSON 请求，把音频写进 out；成功返回 null，失败返回原因 */
     private String post(String url, String key, JSONObject body, File out) {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setConnectTimeout(15000);
-            conn.setReadTimeout(90000);
+            conn.setReadTimeout(60000);
             conn.setRequestMethod("POST");
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("Authorization", "Bearer " + key);
@@ -215,6 +237,8 @@ public class CloudTts {
             in.close();
             if (out.length() <= 1000) return "返回的音频为空";
             return null;
+        } catch (InterruptedIOException e) {
+            return "请求超时";
         } catch (Exception e) {
             return "网络错误：" + e.getClass().getSimpleName();
         } finally {
@@ -225,7 +249,7 @@ public class CloudTts {
     private static String readAll(InputStream in) {
         if (in == null) return "";
         try {
-            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[4096];
             int n;
             while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
@@ -236,45 +260,8 @@ public class CloudTts {
         }
     }
 
-    private void playList(final List<File> files, final int index) {
-        web.post(new Runnable() {
-            @Override
-            public void run() {
-                if (cancelled) return;
-                if (index >= files.size()) {
-                    done();
-                    return;
-                }
-                try {
-                    if (mp != null) {
-                        try { mp.release(); } catch (Exception ignored) { }
-                        mp = null;
-                    }
-                    mp = new MediaPlayer();
-                    mp.setDataSource(files.get(index).getAbsolutePath());
-                    mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
-                        @Override
-                        public void onCompletion(MediaPlayer m) {
-                            playList(files, index + 1);
-                        }
-                    });
-                    mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
-                        @Override
-                        public boolean onError(MediaPlayer m, int what, int extra) {
-                            playError();
-                            return true;
-                        }
-                    });
-                    mp.prepare();
-                    mp.start();
-                } catch (Exception e) {
-                    playError();
-                }
-            }
-        });
-    }
-
-    private void done() {
+    private void done(int gen) {
+        if (gen != generation) return;
         web.post(new Runnable() {
             @Override
             public void run() {
@@ -285,11 +272,13 @@ public class CloudTts {
         });
     }
 
-    private void playError() {
-        final String msg = lastError == null ? "" : lastError;
+    private void fail(final int gen, final String msg) {
+        if (gen != generation) return;
+        lastError = msg;
         web.post(new Runnable() {
             @Override
             public void run() {
+                if (gen != generation) return;
                 try {
                     web.evaluateJavascript(
                             "window.__ttsError&&window.__ttsError(" + JSONObject.quote(msg) + ")", null);
