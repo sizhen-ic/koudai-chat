@@ -26,6 +26,7 @@ public class CloudTts {
     private MediaPlayer mp;
     private Thread worker;
     private volatile boolean cancelled = false;
+    private volatile String lastError = "";
 
     public CloudTts(WebView web) {
         this.web = web;
@@ -45,7 +46,8 @@ public class CloudTts {
         String base = baseUrl.trim();
         while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
         if (base.endsWith("/v1")) base = base.substring(0, base.length() - 3);
-        final String url = base + "/v1/tools/tts";
+        final String url1 = base + "/v1/tools/tts";
+        final String url2 = base + "/tools/tts";
         final String key = apiKey.trim();
         final String vc = (voice == null || voice.trim().isEmpty()) ? "stella" : voice.trim();
 
@@ -56,6 +58,7 @@ public class CloudTts {
         if (!dir.exists()) dir.mkdirs();
 
         cancelled = false;
+        lastError = "";
         worker = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -68,10 +71,19 @@ public class CloudTts {
                         body.put("voice_id", vc);
                         body.put("format", "wav");
                         File out = new File(dir, "ds_" + i + ".wav");
-                        if (!post(url, key, body, out)) { playError(); return; }
+                        String err = post(url1, key, body, out);
+                        if (err != null && err.startsWith("HTTP 404")) {
+                            err = post(url2, key, body, out);   // 有些部署不带 /v1
+                        }
+                        if (err != null) {
+                            lastError = err;
+                            playError();
+                            return;
+                        }
                         files.add(out);
                     }
                 } catch (Exception e) {
+                    lastError = "解析失败：" + e.getClass().getSimpleName();
                     playError();
                     return;
                 }
@@ -158,14 +170,20 @@ public class CloudTts {
             body.put("response_format", "mp3");
             if (rate > 0) body.put("speed", Math.min(2.0, Math.max(0.5, rate)));
 
-            return post(url, key, body, out);
+            String err = post(url, key, body, out);
+            if (err != null) {
+                lastError = err;
+                return false;
+            }
+            return true;
         } catch (Exception e) {
+            lastError = "构造请求失败";
             return false;
         }
     }
 
-    /** 发一个 JSON 请求，把返回的音频写进 out */
-    private boolean post(String url, String key, JSONObject body, File out) {
+    /** 发一个 JSON 请求，把返回的音频写进 out；成功返回 null，失败返回原因 */
+    private String post(String url, String key, JSONObject body, File out) {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
@@ -180,9 +198,14 @@ public class CloudTts {
             os.flush();
             os.close();
 
-            if (conn.getResponseCode() >= 400) return false;
+            int code = conn.getResponseCode();
+            if (code >= 400) {
+                String txt = readAll(conn.getErrorStream());
+                if (txt.length() > 150) txt = txt.substring(0, 150);
+                return "HTTP " + code + (txt.isEmpty() ? "" : " " + txt);
+            }
             InputStream in = conn.getInputStream();
-            if (in == null) return false;
+            if (in == null) return "没有返回内容";
             FileOutputStream fos = new FileOutputStream(out);
             byte[] buf = new byte[8192];
             int n;
@@ -190,11 +213,26 @@ public class CloudTts {
             fos.flush();
             fos.close();
             in.close();
-            return out.length() > 1000;
+            if (out.length() <= 1000) return "返回的音频为空";
+            return null;
         } catch (Exception e) {
-            return false;
+            return "网络错误：" + e.getClass().getSimpleName();
         } finally {
             if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String readAll(InputStream in) {
+        if (in == null) return "";
+        try {
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            in.close();
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8).trim();
+        } catch (Exception e) {
+            return "";
         }
     }
 
@@ -248,11 +286,13 @@ public class CloudTts {
     }
 
     private void playError() {
+        final String msg = lastError == null ? "" : lastError;
         web.post(new Runnable() {
             @Override
             public void run() {
                 try {
-                    web.evaluateJavascript("window.__ttsError&&window.__ttsError()", null);
+                    web.evaluateJavascript(
+                            "window.__ttsError&&window.__ttsError(" + JSONObject.quote(msg) + ")", null);
                 } catch (Exception ignored) { }
             }
         });

@@ -682,19 +682,12 @@ header{
     <div class="section">语音</div>
     <div class="field">
       <label>朗读引擎</label>
-      <select id="fTtsEngine">
-        <option value="system">系统语音（离线、免费、机械）</option>
-        <option value="deepseek">DeepSeek 官方语音（用现在的 Key）</option>
-        <option value="openai">其他 OpenAI 兼容接口</option>
-      </select>
+      <button class="btn ghost" id="btnTtsEngine" type="button" style="width:100%;text-align:left">系统语音</button>
     </div>
     <div id="ttsDsBox" style="display:none">
       <div class="field">
         <label>音色</label>
-        <select id="fTtsDsVoice">
-          <option value="stella">stella · 海星（女声，默认）</option>
-          <option value="tide">tide · 暗潮（男声）</option>
-        </select>
+        <button class="btn ghost" id="btnTtsDsVoice" type="button" style="width:100%;text-align:left">stella · 海星（女声）</button>
         <div class="hint">直接用你上面填的 DeepSeek Key，不用另外注册、不用另外充值，按字符计费。</div>
       </div>
     </div>
@@ -1284,12 +1277,37 @@ async function saveConv(c) {
 }
 /** 云端语音的输入框只在选了对应引擎时显示 */
 function syncTtsBox() {
-  const sel = $('#fTtsEngine');
-  const v = sel ? sel.value : 'system';
+  const v = S.settings.ttsEngine || 'system';
   const ds = $('#ttsDsBox');
   const cloud = $('#ttsCloudBox');
   if (ds) ds.style.display = v === 'deepseek' ? '' : 'none';
   if (cloud) cloud.style.display = v === 'openai' ? '' : 'none';
+
+  const engBtn = $('#btnTtsEngine');
+  if (engBtn) {
+    engBtn.textContent = v === 'deepseek' ? 'DeepSeek 官方语音（用现在的 Key）'
+      : v === 'openai' ? '其他 OpenAI 兼容接口'
+      : '系统语音（离线、免费、机械）';
+  }
+  const vcBtn = $('#btnTtsDsVoice');
+  if (vcBtn) {
+    vcBtn.textContent = S.settings.ttsDsVoice === 'tide' ? 'tide · 暗潮（男声）' : 'stella · 海星（女声）';
+  }
+}
+
+function pickTtsEngine() {
+  openSheet('朗读引擎', [
+    { label: '系统语音', sub: '离线、免费、机械', onPick: () => { S.settings.ttsEngine = 'system'; saveSettings(); syncTtsBox(); } },
+    { label: 'DeepSeek 官方语音', sub: '用你现在的 Key，自然得多', onPick: () => { S.settings.ttsEngine = 'deepseek'; saveSettings(); syncTtsBox(); } },
+    { label: '其他 OpenAI 兼容接口', sub: '需要另外填地址和 Key', onPick: () => { S.settings.ttsEngine = 'openai'; saveSettings(); syncTtsBox(); } },
+  ]);
+}
+
+function pickTtsVoice() {
+  openSheet('音色', [
+    { label: 'stella · 海星', sub: '女声，默认', onPick: () => { S.settings.ttsDsVoice = 'stella'; saveSettings(); syncTtsBox(); } },
+    { label: 'tide · 暗潮', sub: '男声', onPick: () => { S.settings.ttsDsVoice = 'tide'; saveSettings(); syncTtsBox(); } },
+  ]);
 }
 
 const saveSettings = () => idbPut('meta', S.settings, 'settings');
@@ -2496,11 +2514,12 @@ window.__ttsDone = function () {
   ttsMark(-1);
 };
 
-/** 云端合成失败时回调 */
-window.__ttsError = function () {
+/** 云端合成失败时回调，把服务端返回的原因带出来 */
+window.__ttsError = function (msg) {
   ttsOn = null;
   ttsMark(-1);
-  toast('语音合成失败：检查接口地址 / 密钥 / 音色', 3600);
+  const detail = msg ? String(msg).slice(0, 160) : '未知原因';
+  toast('语音合成失败：' + detail, 5000);
 };
 
 async function readAloud(index) {
@@ -2676,13 +2695,12 @@ function openSettings() {
     $('#fTtsRate').value = S.settings.ttsRate;
     $('#ttsRateVal').textContent = Number(S.settings.ttsRate).toFixed(1) + '×';
   }
-  if ($('#fTtsEngine')) {
-    $('#fTtsEngine').value = S.settings.ttsEngine || 'system';
+  if ($('#btnTtsEngine')) {
+    if (S.settings.ttsEngine === 'cloud') S.settings.ttsEngine = 'openai';   // 兼容旧值
     $('#fTtsBase').value = S.settings.ttsBase || '';
     $('#fTtsKey').value = S.settings.ttsKey || '';
     $('#fTtsModel').value = S.settings.ttsModel || '';
     $('#fTtsVoice').value = S.settings.ttsVoice || '';
-    if ($('#fTtsDsVoice')) $('#fTtsDsVoice').value = S.settings.ttsDsVoice === 'tide' ? 'tide' : 'stella';
     syncTtsBox();
   }
   if ($('#fProactive')) $('#fProactive').checked = !!S.settings.proactive;
@@ -2717,13 +2735,11 @@ function saveSettingsFromForm() {
   if ($('#fBgBright')) S.settings.bgBright = Math.max(0.2, Math.min(1.2, Number($('#fBgBright').value) || DEFAULTS.bgBright));
   if ($('#fBgDim')) S.settings.bgDim = Math.max(0, Math.min(0.75, Number($('#fBgDim').value) || 0));
   if ($('#fTtsRate')) S.settings.ttsRate = Math.max(0.6, Math.min(1.8, Number($('#fTtsRate').value) || 1));
-  if ($('#fTtsEngine')) {
-    S.settings.ttsEngine = $('#fTtsEngine').value || 'system';
+  if ($('#btnTtsEngine')) {
     S.settings.ttsBase = $('#fTtsBase').value.trim();
     S.settings.ttsKey = $('#fTtsKey').value.trim();
     S.settings.ttsModel = $('#fTtsModel').value.trim();
     S.settings.ttsVoice = $('#fTtsVoice').value.trim();
-    if ($('#fTtsDsVoice')) S.settings.ttsDsVoice = $('#fTtsDsVoice').value === 'tide' ? 'tide' : 'stella';
   }
   if ($('#fProactive')) S.settings.proactive = !!$('#fProactive').checked;
   if ($('#fPingMin')) S.settings.proactiveMin = Math.max(15, Number($('#fPingMin').value) || 30);
@@ -3328,8 +3344,10 @@ function resetBackground() {
       if (lbl) lbl.textContent = Number(ttsRate.value).toFixed(1) + '×';
     });
   }
-  const ttsEngine = $('#fTtsEngine');
-  if (ttsEngine) ttsEngine.addEventListener('change', syncTtsBox);
+  const engBtn = $('#btnTtsEngine');
+  if (engBtn) engBtn.addEventListener('click', pickTtsEngine);
+  const vcBtn = $('#btnTtsDsVoice');
+  if (vcBtn) vcBtn.addEventListener('click', pickTtsVoice);
 
   const pMin = $('#fPingMin');
   if (pMin) pMin.addEventListener('input', () => {
