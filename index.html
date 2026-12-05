@@ -1397,7 +1397,7 @@ function makeTurn(m, index, total) {
     speak: TTS_ICONS.speak,
   };
   if (m.role === 'user') {
-    bar.innerHTML = '<button data-act="copy">复制</button><button data-act="edit">编辑</button><button data-act="del">删除</button>';
+    bar.innerHTML = '<button data-act="copy">复制</button><button data-act="resend">重发</button><button data-act="edit">编辑</button><button data-act="del">删除</button>';
   } else {
     bar.innerHTML =
       '<button data-act="speak" aria-label="朗读">' + ICON.speak + '</button>' +
@@ -2590,6 +2590,17 @@ async function readAloud(index) {
   ttsMark(index);
 }
 
+/** 把你发过的一句话原样再发一次，等它重新回答 */
+async function resendMessage(index) {
+  const c = S.current;
+  const m = c && c.messages[index];
+  if (!m) return;
+  if (m.role !== 'user') return;
+  if (S.streaming) { toast('正在回答，先停下', 2200); return; }
+  if (!m.content && !(m.atts && m.atts.length)) { toast('这条没有内容', 2200); return; }
+  await sendUser(m.content || '', m.atts);
+}
+
 async function copyText(t) {
   try { await navigator.clipboard.writeText(t); toast('已复制'); }
   catch (e) {
@@ -3171,7 +3182,9 @@ msgEl().addEventListener('click', (e) => {
   if (btn) {
     const turn = btn.closest('.turn');
     const idx = turn ? parseInt(turn.dataset.i, 10) : -1;
-    if (btn.getAttribute('data-act') === 'speak') { readAloud(idx); return; }
+    const act = btn.getAttribute('data-act');
+    if (act === 'speak') { readAloud(idx); return; }
+    if (act === 'resend') { resendMessage(idx); return; }
     if (idx >= 0) msgMenu(idx);
     return;
   }

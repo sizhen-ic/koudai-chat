@@ -21,11 +21,9 @@ import java.util.List;
 
 /**
  * 云端语音：把文字发给 TTS 接口，拿回音频再播放。
- * 放在 Java 里做，一是绕开 WebView 的跨域限制，二是能把长文本切段连播。
  *
- * 并发用一个「代次」号控制：每次开始朗读、每次停止都让代次 +1，
- * 旧线程发现自己过期就安静退出——既不打断它（打断会产生 InterruptedIOException 噪音），
- * 也不会让被取代的任务弹出错误提示。
+ * 边合成边播：第一段下载完就开声，后面的段落边播边下，不用等整段合成完。
+ * 并发用「代次」号控制：每次开始/停止都让代次 +1，旧任务发现自己过期就安静退出。
  */
 public class CloudTts {
 
@@ -33,6 +31,10 @@ public class CloudTts {
     private MediaPlayer mp;
     private volatile int generation = 0;
     private volatile String lastError = "";
+
+    /** 已经下载好、可以播的段落（按顺序） */
+    private final List<File> ready = new ArrayList<>();
+    private volatile boolean synthFinished = false;
 
     public CloudTts(WebView web) {
         this.web = web;
@@ -53,14 +55,13 @@ public class CloudTts {
         final String url2 = base + "/tools/tts";
         final String key = apiKey.trim();
         final String vc = (voice == null || voice.trim().isEmpty()) ? "stella" : voice.trim();
-        final List<String> chunks = split(text, 900);
+        final List<String> chunks = split(text, 350);
         if (chunks.isEmpty()) return false;
         final File dir = cacheDir();
 
         new Thread(new Runnable() {
             @Override
             public void run() {
-                List<File> files = new ArrayList<>();
                 for (int i = 0; i < chunks.size(); i++) {
                     if (gen != generation) return;
                     try {
@@ -78,17 +79,18 @@ public class CloudTts {
                         String prep = prepareWav(out);
                         if (gen != generation) return;
                         if (prep != null) { fail(gen, prep); return; }
-                        files.add(out);
+                        pushReady(out);
                     } catch (Exception e) {
                         if (gen != generation) return;
                         fail(gen, "构造请求失败");
                         return;
                     }
                 }
-                if (gen != generation) return;
-                playList(gen, files, 0);
+                synthFinished = true;
             }
         }).start();
+
+        playFrom(gen, 0);
         return true;
     }
 
@@ -107,14 +109,13 @@ public class CloudTts {
         final String mdl = (model == null || model.trim().isEmpty()) ? "FunAudioLLM/CosyVoice2-0.5B" : model.trim();
         final String vc = (voice == null || voice.trim().isEmpty()) ? "FunAudioLLM/CosyVoice2-0.5B:claire" : voice.trim();
         final float rt = rate;
-        final List<String> chunks = split(text, 400);
+        final List<String> chunks = split(text, 300);
         if (chunks.isEmpty()) return false;
         final File dir = cacheDir();
 
         new Thread(new Runnable() {
             @Override
             public void run() {
-                List<File> files = new ArrayList<>();
                 for (int i = 0; i < chunks.size(); i++) {
                     if (gen != generation) return;
                     try {
@@ -128,30 +129,48 @@ public class CloudTts {
                         String err = post(url, key, body, out);
                         if (gen != generation) return;
                         if (err != null) { fail(gen, err); return; }
-                        files.add(out);
+                        pushReady(out);
                     } catch (Exception e) {
                         if (gen != generation) return;
                         fail(gen, "构造请求失败");
                         return;
                     }
                 }
-                if (gen != generation) return;
-                playList(gen, files, 0);
+                synthFinished = true;
             }
         }).start();
+
+        playFrom(gen, 0);
         return true;
     }
 
     @JavascriptInterface
     public void stop() {
-        generation++;          // 让在跑的任务作废，它自己会退出
+        generation++;
+        synthFinished = true;
         releasePlayer();
     }
 
     private int startRun() {
         stop();
         lastError = "";
+        synchronized (ready) {
+            ready.clear();
+        }
+        synthFinished = false;
         return ++generation;
+    }
+
+    private void pushReady(File f) {
+        synchronized (ready) {
+            ready.add(f);
+        }
+    }
+
+    private File snapshotAt(int index) {
+        synchronized (ready) {
+            return index < ready.size() ? ready.get(index) : null;
+        }
     }
 
     private File cacheDir() {
@@ -173,39 +192,51 @@ public class CloudTts {
         });
     }
 
-    private void playList(final int gen, final List<File> files, final int index) {
+    /** 播第 index 段；还没下载好就等一会儿再看 */
+    private void playFrom(final int gen, final int index) {
         web.post(new Runnable() {
             @Override
             public void run() {
                 if (gen != generation) return;
-                if (index >= files.size()) { done(gen); return; }
-                try {
-                    if (mp != null) {
-                        try { mp.release(); } catch (Exception ignored) { }
-                        mp = null;
+                File f = snapshotAt(index);
+                if (f != null) { playOne(gen, f, index); return; }
+                if (synthFinished) { done(gen); return; }
+                web.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        playFrom(gen, index);
                     }
-                    mp = new MediaPlayer();
-                    mp.setDataSource(files.get(index).getAbsolutePath());
-                    mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
-                        @Override
-                        public void onCompletion(MediaPlayer m) {
-                            playList(gen, files, index + 1);
-                        }
-                    });
-                    mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
-                        @Override
-                        public boolean onError(MediaPlayer m, int what, int extra) {
-                            fail(gen, "音频播放失败");
-                            return true;
-                        }
-                    });
-                    mp.prepare();
-                    mp.start();
-                } catch (Exception e) {
-                    fail(gen, "音频播放失败（" + e.getClass().getSimpleName() + "）");
-                }
+                }, 120);
             }
         });
+    }
+
+    private void playOne(final int gen, final File f, final int index) {
+        try {
+            if (mp != null) {
+                try { mp.release(); } catch (Exception ignored) { }
+                mp = null;
+            }
+            mp = new MediaPlayer();
+            mp.setDataSource(f.getAbsolutePath());
+            mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                @Override
+                public void onCompletion(MediaPlayer m) {
+                    playFrom(gen, index + 1);
+                }
+            });
+            mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                @Override
+                public boolean onError(MediaPlayer m, int what, int extra) {
+                    fail(gen, "音频播放失败");
+                    return true;
+                }
+            });
+            mp.prepare();
+            mp.start();
+        } catch (Exception e) {
+            fail(gen, "音频播放失败（" + e.getClass().getSimpleName() + "）");
+        }
     }
 
     /**
@@ -228,9 +259,7 @@ public class CloudTts {
                 }
                 return "返回的不是 WAV（开头：" + sb + "）";
             }
-            // RIFF size = 文件长度 - 8
             writeLe32(raf, 4, (int) (len - 8));
-            // 找到 data 块，把它的长度改成剩余字节数
             int idx = -1;
             for (int i = 12; i + 8 <= head.length; i++) {
                 if (head[i] == 'd' && head[i + 1] == 'a' && head[i + 2] == 't' && head[i + 3] == 'a') {
