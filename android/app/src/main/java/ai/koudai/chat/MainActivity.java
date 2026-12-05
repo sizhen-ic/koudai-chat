@@ -27,6 +27,7 @@ public class MainActivity extends Activity {
     private WebView web;
     private ValueCallback<Uri[]> filePathCallback;
     private TtsBridge tts;
+    private CloudTts cloudTts;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -79,10 +80,13 @@ public class MainActivity extends Activity {
 
         web.addJavascriptInterface(new StoreBridge(this), "KoudaiNative");
 
-        // 语音朗读：交给系统 TTS 引擎，不联网
+        // 语音朗读：系统 TTS（离线）+ 云端神经 TTS
         tts = new TtsBridge(web);
         tts.init(this);
         web.addJavascriptInterface(tts, "KoudaiTTS");
+
+        cloudTts = new CloudTts(web);
+        web.addJavascriptInterface(cloudTts, "KoudaiCloudTTS");
 
         // 主动消息：定时 + 通知
         NotifyBridge.ensureChannel(this);
@@ -163,6 +167,10 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (cloudTts != null) {
+            cloudTts.stop();
+            cloudTts = null;
+        }
         if (tts != null) {
             tts.shutdown();
             tts = null;

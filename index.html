@@ -681,6 +681,33 @@ header{
 
     <div class="section">语音</div>
     <div class="field">
+      <label>朗读引擎</label>
+      <select id="fTtsEngine">
+        <option value="system">系统语音（离线、免费、机械）</option>
+        <option value="cloud">云端神经语音（有人味、按字数计费）</option>
+      </select>
+    </div>
+    <div id="ttsCloudBox" style="display:none">
+      <div class="field">
+        <label>接口地址</label>
+        <input type="text" id="fTtsBase" placeholder="https://api.siliconflow.cn/v1">
+      </div>
+      <div class="field">
+        <label>API Key</label>
+        <input type="password" id="fTtsKey" placeholder="sk-...">
+        <div class="hint">任何 OpenAI 兼容的 <code>/audio/speech</code> 接口都能用：硅基流动、OpenAI、其他中转都行。只存在本机。</div>
+      </div>
+      <div class="field">
+        <label>模型</label>
+        <input type="text" id="fTtsModel" placeholder="FunAudioLLM/CosyVoice2-0.5B">
+      </div>
+      <div class="field">
+        <label>音色</label>
+        <input type="text" id="fTtsVoice" placeholder="FunAudioLLM/CosyVoice2-0.5B:claire">
+        <div class="hint">硅基流动：claire 温柔、anna 沉稳、bella 激情、diana 欢快（女声）；alex 沉稳、benjamin 低沉、charles 磁性、david 欢快（男声）。要带模型前缀。</div>
+      </div>
+    </div>
+    <div class="field">
       <label>朗读语速 <span id="ttsRateVal" style="color:var(--fg3)"></span></label>
       <input type="range" id="fTtsRate" min="0.6" max="1.8" step="0.1">
       <div class="hint" id="ttsHint">点消息下方的喇叭图标即可朗读。</div>
@@ -1164,6 +1191,11 @@ const DEFAULTS = {
   bgBright: 0.84,
   bgDim: 0.10,
   ttsRate: 1,
+  ttsEngine: 'system',
+  ttsBase: 'https://api.siliconflow.cn/v1',
+  ttsKey: '',
+  ttsModel: 'FunAudioLLM/CosyVoice2-0.5B',
+  ttsVoice: 'FunAudioLLM/CosyVoice2-0.5B:claire',
   proactive: false,
   proactiveMin: 30,
   proactiveMax: 720,
@@ -1238,6 +1270,13 @@ async function saveConv(c) {
     try { await idbPut('meta', c.id, 'currentId'); } catch (e) { /* 忽略 */ }
   }
 }
+/** 云端语音的输入框只在选了"云端"时显示 */
+function syncTtsBox() {
+  const box = $('#ttsCloudBox');
+  const sel = $('#fTtsEngine');
+  if (box && sel) box.style.display = sel.value === 'cloud' ? '' : 'none';
+}
+
 const saveSettings = () => idbPut('meta', S.settings, 'settings');
 
 /* =========================================================
@@ -2424,6 +2463,9 @@ function ttsMark(index) {
 
 function stopRead() {
   try {
+    if (window.KoudaiCloudTTS && typeof window.KoudaiCloudTTS.stop === 'function') window.KoudaiCloudTTS.stop();
+  } catch (e) { /* 忽略 */ }
+  try {
     if (window.KoudaiTTS && typeof window.KoudaiTTS.stop === 'function') window.KoudaiTTS.stop();
   } catch (e) { /* 忽略 */ }
   try {
@@ -2439,6 +2481,13 @@ window.__ttsDone = function () {
   ttsMark(-1);
 };
 
+/** 云端合成失败时回调 */
+window.__ttsError = function () {
+  ttsOn = null;
+  ttsMark(-1);
+  toast('语音合成失败：检查接口地址 / 密钥 / 音色', 3600);
+};
+
 async function readAloud(index) {
   const c = S.current;
   const m = c && c.messages[index];
@@ -2452,11 +2501,29 @@ async function readAloud(index) {
   const rate = Number(S.settings.ttsRate) || 1;
   let started = false;
 
-  try {
-    if (window.KoudaiTTS && window.KoudaiTTS.ready()) {
-      started = window.KoudaiTTS.speak(text, rate);
+  // 1. 云端神经 TTS（Java 侧发请求，绕开跨域）
+  if (S.settings.ttsEngine === 'cloud' && S.settings.ttsKey) {
+    try {
+      if (window.KoudaiCloudTTS && typeof window.KoudaiCloudTTS.speak === 'function') {
+        started = !!window.KoudaiCloudTTS.speak(
+          S.settings.ttsBase, S.settings.ttsKey, S.settings.ttsModel, S.settings.ttsVoice, text, rate);
+        if (!started) toast('云端朗读没启动，检查接口设置', 3000);
+      } else {
+        toast('当前环境不支持云端语音，请用 APK', 3000);
+      }
+    } catch (e) {
+      started = false;
     }
-  } catch (e) { /* 落到浏览器引擎 */ }
+  }
+
+  // 2. 系统 TTS
+  if (!started) {
+    try {
+      if (window.KoudaiTTS && window.KoudaiTTS.ready()) {
+        started = window.KoudaiTTS.speak(text, rate);
+      }
+    } catch (e) { /* 落到浏览器引擎 */ }
+  }
 
   if (!started && window.speechSynthesis && window.SpeechSynthesisUtterance) {
     try {
@@ -2581,6 +2648,14 @@ function openSettings() {
     $('#fTtsRate').value = S.settings.ttsRate;
     $('#ttsRateVal').textContent = Number(S.settings.ttsRate).toFixed(1) + '×';
   }
+  if ($('#fTtsEngine')) {
+    $('#fTtsEngine').value = S.settings.ttsEngine === 'cloud' ? 'cloud' : 'system';
+    $('#fTtsBase').value = S.settings.ttsBase || '';
+    $('#fTtsKey').value = S.settings.ttsKey || '';
+    $('#fTtsModel').value = S.settings.ttsModel || '';
+    $('#fTtsVoice').value = S.settings.ttsVoice || '';
+    syncTtsBox();
+  }
   if ($('#fProactive')) $('#fProactive').checked = !!S.settings.proactive;
   if ($('#fPingMin')) {
     $('#fPingMin').value = S.settings.proactiveMin;
@@ -2613,6 +2688,13 @@ function saveSettingsFromForm() {
   if ($('#fBgBright')) S.settings.bgBright = Math.max(0.2, Math.min(1.2, Number($('#fBgBright').value) || DEFAULTS.bgBright));
   if ($('#fBgDim')) S.settings.bgDim = Math.max(0, Math.min(0.75, Number($('#fBgDim').value) || 0));
   if ($('#fTtsRate')) S.settings.ttsRate = Math.max(0.6, Math.min(1.8, Number($('#fTtsRate').value) || 1));
+  if ($('#fTtsEngine')) {
+    S.settings.ttsEngine = $('#fTtsEngine').value === 'cloud' ? 'cloud' : 'system';
+    S.settings.ttsBase = $('#fTtsBase').value.trim();
+    S.settings.ttsKey = $('#fTtsKey').value.trim();
+    S.settings.ttsModel = $('#fTtsModel').value.trim();
+    S.settings.ttsVoice = $('#fTtsVoice').value.trim();
+  }
   if ($('#fProactive')) S.settings.proactive = !!$('#fProactive').checked;
   if ($('#fPingMin')) S.settings.proactiveMin = Math.max(15, Number($('#fPingMin').value) || 30);
   applyBgLook();
@@ -2626,7 +2708,7 @@ function saveSettingsFromForm() {
 function exportAll() {
   const data = {
     app: 'koudai-chat', version: 2, exportedAt: new Date().toISOString(),
-    settings: Object.assign({}, S.settings, { apiKey: '' }),
+    settings: Object.assign({}, S.settings, { apiKey: '', ttsKey: '' }),
     convs: S.convs,
   };
   const blobText = JSON.stringify(data, null, 2);
@@ -3216,6 +3298,8 @@ function resetBackground() {
       if (lbl) lbl.textContent = Number(ttsRate.value).toFixed(1) + '×';
     });
   }
+  const ttsEngine = $('#fTtsEngine');
+  if (ttsEngine) ttsEngine.addEventListener('change', syncTtsBox);
 
   const pMin = $('#fPingMin');
   if (pMin) pMin.addEventListener('input', () => {
