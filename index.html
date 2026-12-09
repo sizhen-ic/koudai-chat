@@ -546,7 +546,7 @@ header{
   <div id="composer">
     <div class="pendingrow" id="pending"></div>
     <div class="inputrow">
-      <textarea id="input" rows="1" placeholder="发消息或按住说话" enterkeyhint="send"></textarea>
+      <textarea id="input" rows="1" placeholder="发消息或按住说话" enterkeyhint="enter"></textarea>
     </div>
     <div class="toolrow">
       <button class="chip" id="chipThink">
@@ -2880,7 +2880,8 @@ inputEl.addEventListener('input', () => { autosize(); syncSend(); });
 inputEl.addEventListener('compositionstart', () => { inputEl.dataset.ime = '1'; });
 inputEl.addEventListener('compositionend', () => { inputEl.dataset.ime = ''; });
 inputEl.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey && !inputEl.dataset.ime) {
+  // 手机上回车就是换行（软键盘没有 Shift）；想直接发用 Ctrl/⌘ + 回车
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !inputEl.dataset.ime) {
     e.preventDefault();
     send();
   }
